@@ -1,52 +1,122 @@
-# Microservice Post (ms-post)
+# ms-post
 
-## Project Overview & Value Proposition
+Posts and comments service of the Volontariapp platform, exposed over gRPC.
 
-Le microservice **`ms-post`** gère la création, la lecture et l'interaction (commentaires, likes) avec les publications (Posts) au sein de la plateforme Volontariapp. C'est un service backend headless communicant exclusivement via des interfaces gRPC.
+## Overview
 
-De la même manière que les autres microservices de la plateforme, `ms-post` bénéficie d'une architecture hautement découplée et réutilisable. Il reçoit ses requêtes de l'API Gateway accompagnées d'un Token Interne garantissant le contexte de sécurité et d'autorisation, lui permettant de se focaliser uniquement sur l'orchestration des cas d'usages métier.
+- Owns posts and comments in a dedicated PostgreSQL database (`ms_post`): create, update, delete and list posts, create, delete and list comments.
+- Headless service: it only exposes gRPC endpoints (contracts from `proto-registry`, consumed through `@volontariapp/contracts` and `@volontariapp/contracts-nest`), called by the `api-gateway` with a signed internal token checked by `@volontariapp/auth`.
+- Business logic, entities and repositories live in the shared package `@volontariapp/domain-post` (in `npm-packages`).
+- Calls `ms-storage` (through `@volontariapp/storage-client`) to confirm the files attached to a post, and `ms-social` (`GetEventsRelatedToPosts`) to resolve the events linked to posts.
+- Publishes domain events through the transactional outbox (`event_queue` table), relayed to Redis Streams by `outbox-runners`.
 
-## Key Features
+## gRPC API
 
-- **Gestion des Publications** : Création, édition, suppression et récupération des flux d'actualité (Posts).
-- **Architecture Contract-First (gRPC)** : Exposition de services gRPC définis et versionnés dans le dépôt central `proto-registry`.
-- **Délégation de l'Autorisation** : Utilisation du Token Interne (transmis par l'API Gateway) pour identifier l'utilisateur effectuant l'action sans logique RBAC locale complexe.
-- **Outbox Pattern** : Publication fiable des événements de domaine asynchrones (ex: `PostCreated`, `CommentAdded`) sans risque de double-écriture grâce à `outbox-runners`.
-- **Réutilisabilité Métier (DRY)** : Logique métier entièrement centralisée dans le paquet interne `@volontariapp/domain-post`.
+`PostService`, implemented in `src/modules/post/controllers/`:
 
-## Tech Stack & Dependencies
+| Kind | Methods |
+| :--- | :--- |
+| Commands | `CreatePost`, `UpdatePost`, `DeletePost`, `CreateComment`, `DeleteComment` |
+| Queries | `GetPost`, `ListPosts`, `ListPostsByIds`, `ListRecentPostsByAuthors`, `ListComments`, `ListCommentsByAuthor` |
 
-| Composant                 | Technologie                     | Usage / Rôle                                              |
-| :------------------------ | :------------------------------ | :-------------------------------------------------------- |
-| **Framework Base**        | NestJS                          | Injection de dépendances et structure modulaire.          |
-| **Logique Métier**        | `@volontariapp/domain-post`     | Librairie partagée contenant les entités (DDD).           |
-| **Persistance**           | PostgreSQL & TypeORM            | Base de données relationnelle pour le stockage des posts. |
-| **Messagerie Asynchrone** | BullMQ / `@volontariapp/outbox` | Implémentation du pattern Outbox.                         |
-| **Communication RPC**     | gRPC (`@grpc/grpc-js`)          | Transport réseau interne.                                 |
+Behaviour worth knowing:
 
-## Getting Started
+- **Idempotent creation**: the post id is a UUID v5 derived from `<userId>:<idempotencyKey>` in the `POST_ID_NAMESPACE` namespace, so a retried `CreatePost` maps to the same post.
+- **Media**: when a post has files, `CreatePost` asks `ms-storage` to confirm the attachment. If `ms-storage` is unavailable, the post is created with `media_status=PENDING` and the attachment is resolved asynchronously.
+- **Saga status**: posts and comments carry a `saga_status` column (`PENDING` by default, `DONE`, `CANCEL`).
+- **In-memory caches**: bounded TTL caches per pod for the post list total (10 s) and for post to event links (30 s for a link, 5 s for no link), see `src/modules/post/providers/`.
 
-### Prérequis
+## Events
 
-- **Node.js** (>= 24.14.0)
-- **Package Manager** : Yarn v4 (`corepack enable`)
-- Accès à l'infrastructure locale PostgreSQL et Redis.
+Written to `event_queue` by `@volontariapp/domain-post`:
 
-### Installation & Exécution
+| Event | When |
+| :--- | :--- |
+| `post.created`, `post.deleted` | A post is created or deleted |
+| `post.comment.created`, `post.comment.deleted` | A comment is created or deleted |
+
+## Getting started
+
+### Prerequisites
+
+- Node.js 24 (the version used by the `Dockerfile`)
+- Yarn 4 (`corepack enable`)
+- A PostgreSQL instance; the shared local stack (PostgreSQL, Redis, and more) is provided by [`ci-tools`](https://github.com/Volontariapp/ci-tools)
+- The internal token public key referenced by `auth.internalPublicKeyPath` (`certs/internal.pub` by default)
+
+### Install and run
 
 ```bash
-cd ms-post
 yarn install
 
-# Lancement en mode développement avec Hot-Reload
-yarn start:dev
+# Run the database migrations against the local database
+yarn migration:run:local
 
-# Génération et exécution des migrations
-yarn migration:generate
-yarn migration:run:dev
+# Start with hot reload (NODE_ENV=local, or start:dev for NODE_ENV=development)
+yarn start:local
 ```
 
-## Testing & CI/CD
+The process serves gRPC on `microServices.msPostUrl` (default `localhost:5002`) and an HTTP server on `port` (default `3002`) for the health endpoint.
 
-Les tests E2E nécessitent une infrastructure complète de base de données, instanciée via des conteneurs isolés orchestrés par le sous-module `ci-tools`.
-Le déploiement est piloté par des workflows GitHub Actions (validation, build d'image Docker OCI) déployés ensuite via l'orchestrateur GitOps.
+### Tests and lint
+
+```bash
+yarn test        # unit tests (*.spec.ts under src/)
+yarn test:cov
+yarn lint
+```
+
+End-to-end tests run in CI through the shared `ci-tools` E2E orchestrator.
+
+### Migrations
+
+```bash
+yarn migration:generate
+yarn migration:run:<local|dev|test|prod>
+yarn migration:revert:<local|dev|test|prod>
+```
+
+`src/migrations/common/` holds the outbox and job audit tables shared across services; `src/migrations/domain/` holds posts, comments, media status, saga status and feed indexes.
+
+## Configuration
+
+Configuration is loaded by `@volontariapp/config` from `config/*.config.json` (selected by `NODE_ENV`) and validated against `CustomConfig` (`src/config/base-config.ts`). Environment variables override values through `config/custom-env-vars.json`:
+
+| Variable | Config key | Purpose |
+| :--- | :--- | :--- |
+| `PORT` | `port` | HTTP port (health) |
+| `DB_HOST`, `DB_PORT`, `DB_USERNAME`, `DB_PASSWORD`, `DB_NAME`, `DB_MAX_POOL_SIZE`, `DB_SSL` | `db.*` | PostgreSQL connection |
+| `LOGGER_LEVEL`, `LOGGER_FORMAT` | `logger.*` | Logging |
+| `AUTH_INTERNAL_PUBLIC_KEY_PATH` | `auth.internalPublicKeyPath` | Verifies the internal token minted by the gateway |
+| `MS_USER_URL`, `MS_POST_URL`, `MS_EVENT_URL`, `MS_SOCIAL_URL`, `MS_WS_URL`, `MS_STORAGE_URL` | `microServices.*` | gRPC addresses (own listen address and peers) |
+| `POST_ID_NAMESPACE` | `postIdNamespace` | UUID namespace used to derive post ids (must be a UUID) |
+
+## Project structure
+
+```text
+src/
+├── main.ts                 # Bootstrap: config, logger, gRPC microservice
+├── app.module.ts
+├── config/                 # CustomConfig, AppConfigService, TypeORM data source
+├── grpc/                   # gRPC client registrations
+├── common/                 # Cache helpers, exception filter, validation pipe
+├── migrations/             # common/ (outbox) and domain/ (posts, comments)
+├── providers/database/     # TypeORM module
+└── modules/post/           # Controllers, DTOs, transformers, caches, ms-social client
+```
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the split between this service and `@volontariapp/domain-post`.
+
+## CI/CD
+
+`.github/workflows/ci.yml` calls the reusable workflows of `ci-tools` (lint, tests, Docker image, E2E) and, on `main`, updates the submodule in the `deploy` repository (GitOps with ArgoCD).
+
+## Related repositories
+
+- [api-gateway](https://github.com/Volontariapp/api-gateway): REST entry point that calls this service
+- [npm-packages](https://github.com/Volontariapp/npm-packages): `@volontariapp/domain-post` and the shared packages
+- [proto-registry](https://github.com/Volontariapp/proto-registry): gRPC contracts
+- [ms-social](https://github.com/Volontariapp/ms-social), [ms-storage](https://github.com/Volontariapp/ms-storage): services called by `ms-post`
+- [outbox-runners](https://github.com/Volontariapp/outbox-runners), [post-processors-runner](https://github.com/Volontariapp/post-processors-runner)
+- [ci-tools](https://github.com/Volontariapp/ci-tools), [deploy](https://github.com/Volontariapp/deploy)
+- Organization: https://github.com/Volontariapp
